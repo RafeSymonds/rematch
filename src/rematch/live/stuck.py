@@ -162,3 +162,25 @@ def accept_human(s: Session, name: str, source: str) -> tuple[bool, str]:
         return True, f"attempt {attempt_id}"
     finally:
         conn.close()
+
+
+def demote_match(conn: sqlite3.Connection, name: str) -> tuple[bool, str]:
+    """A matched function that cannot integrate with its neighbours goes back to stuck: its
+    match row is removed (the attempt and its source stay), and the TU integrates around it."""
+    row = conn.execute(
+        "SELECT f.id, f.status, m.integrated_commit FROM functions f"
+        " LEFT JOIN matches m ON m.function_id = f.id WHERE f.name = ?",
+        (name,),
+    ).fetchone()
+    if row is None:
+        return False, "no such function"
+    fid, status, commit = row
+    if status != "matched" or commit:
+        return (
+            False,
+            f"status {status}{', integrated' if commit else ''}: only unintegrated matches",
+        )
+    with conn:
+        conn.execute("DELETE FROM matches WHERE function_id = ?", (fid,))
+        conn.execute("UPDATE functions SET status = 'stuck' WHERE id = ?", (fid,))
+    return True, "back to stuck; its attempts keep the matching source"

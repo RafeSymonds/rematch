@@ -29,7 +29,7 @@ from rematch.worker.attempt import (
     run_config,
     start_run,
 )
-from rematch.worker.invoke import InvokeConfig
+from rematch.worker.invoke import FILE_TASK_ALLOWED, FILE_TASK_TOOLS, InvokeConfig
 from rematch.worker.sandbox import FunctionRecord, make_context
 from rematch.worker.task import CompileSpec
 
@@ -182,6 +182,8 @@ def run_tu_fix(
         system_prompt_file=system,
         deny_read_roots=deny_roots(s),
         api_key=s.settings.anthropic_api_key.get_secret_value(),
+        tools=FILE_TASK_TOOLS,
+        allowed_tools=FILE_TASK_ALLOWED,
     )
     stream = s.settings.rematch_var / "logs" / str(run_id) / f"{attempt_id}.jsonl"
     fake = FunctionRecord(0, spec.tu, 0, "", spec.tu, "asm", "thumb", False)

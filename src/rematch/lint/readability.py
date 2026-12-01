@@ -19,7 +19,16 @@ _COMMENT_OR_STRING = re.compile(
 _TYPE = r"(?:unsigned\s+|signed\s+|const\s+|volatile\s+|struct\s+|union\s+|enum\s+)*\w+\s*\**"
 _RULES: list[tuple[str, str, re.Pattern[str]]] = [
     ("fail", "inline asm", re.compile(r"\b(?:asm|__asm__?)\b")),
-    ("fail", "#pragma", re.compile(r"^\s*#\s*pragma\b", re.MULTILINE)),
+    # optimization pragmas around one function are allowed: some original functions were built
+    # at a lower level (optimization_level 2 with common subexpressions off)
+    (
+        "fail",
+        "#pragma",
+        re.compile(
+            r"^\s*#\s*pragma\b(?!\s+(?:push|pop|optimization_level\s+(?:\d|reset)|opt_[a-z_]+\s+(?:on|off|reset)|force_active\s+(?:on|off|reset)|explicit_zero_data\s+(?:on|off|reset))\s*$)",
+            re.MULTILINE,
+        ),
+    ),
     ("fail", "do { } while (0) outside a macro", re.compile(r"\bwhile\s*\(\s*0\s*\)\s*;")),
     ("fail", "self-assignment", re.compile(r"(?<![\w.>])(\w+)\s*=\s*\1\s*;")),
     ("flag", "goto", re.compile(r"\bgoto\b")),

@@ -99,6 +99,17 @@ class CompileDB:
         except KeyError:
             raise CompileDBError(f"no compile_commands entry for {tu_path}") from None
 
+    def c_entry_near(self, path: str) -> CompileEntry:
+        """A C file's own entry, else (a file newer than the build) the first C entry in its
+        directory, else the first C entry."""
+        if path in self._by_file:
+            return self._by_file[path]
+        c_entries = [e for e in self._entries if e.is_c]
+        if not c_entries:
+            raise CompileDBError(f"no C entries to compile {path} with")
+        near = [e for e in c_entries if Path(e.file).parent == Path(path).parent]
+        return (near or c_entries)[0]
+
     def c_template_for(self, tu_path: str) -> CompileEntry:
         """C compile argv for a TU with no C entry of its own (an assembly TU).
 

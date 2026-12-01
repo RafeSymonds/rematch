@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import threading
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -450,7 +452,16 @@ def integrate_cmd(
     dry_run: bool = typer.Option(False, "--dry-run", help="Plan and check pieces; write nothing."),
     fix: bool = typer.Option(False, "--fix", help="Run a tu_fix agent on failing pieces."),
     data: bool = typer.Option(
-        False, "--data", help="tu_data: move fully converted TUs' data into C (with --fix)."
+        False,
+        "--data",
+        help="tu_data: move data into C, for fully converted TUs and for TUs where only"
+        " stuck functions remain (with --fix; --dry-run lists the eligible TUs).",
+    ),
+    separate: bool = typer.Option(
+        False,
+        "--separate",
+        help="With --data: a fully converted TU's data goes to data-only files beside its"
+        " functions' C file (src/<stem>_data*.c), as for TUs with stuck functions.",
     ),
     types: bool = typer.Option(
         False, "--types", help="Merge duplicate provisional types in fully converted TUs."
@@ -464,8 +475,12 @@ def integrate_cmd(
     model: str | None = typer.Option(None),
     effort: str | None = typer.Option(None),
     yes: bool = typer.Option(False, "--yes", help="Confirm token spend (with --fix)."),
+    retry: bool = typer.Option(
+        False, "--retry", help="Try the --tu TUs again even if these exact inputs failed."
+    ),
 ) -> None:
     """Move matched functions into C on rematch/live, verified by full builds (SPEC §10)."""
+    from rematch.integrate import run as integrate_run
     from rematch.integrate.run import (
         IntegrateError,
         converted_tus,
@@ -478,6 +493,8 @@ def integrate_cmd(
     from rematch.integrate.tu_fix import run_tu_fix
 
     s = _session()
+    if retry:
+        integrate_run.RETRY.update(tu)
     if verify_branch_:
         try:
             results = verify_branch(s, _echo_err, since)
@@ -541,7 +558,11 @@ def integrate_cmd(
                 dry_run=dry_run,
                 log=_echo_err,
                 fix=fixer,
-                step="data" if data else "types" if types else "functions",
+                step=("data_separate" if separate else "data")
+                if data
+                else "types"
+                if types
+                else "functions",
                 fix_data=data_fixer,
             )
         except IntegrateError as exc:
@@ -551,8 +572,29 @@ def integrate_cmd(
         conn.close()
     for o in outcomes:
         typer.echo(f"{o.status:9} {o.tu}: {o.detail}")
+    if data and dry_run:
+        counts = Counter(o.status for o in outcomes)
+        typer.echo(", ".join(f"{n} {status}" for status, n in sorted(counts.items())))
     if any(o.status == "failed" for o in outcomes):
         raise typer.Exit(1)
+
+
+@app.command("data-left")
+def data_left_cmd(
+    json_out: Path | None = typer.Option(None, "--json", help="Also write the report as JSON."),
+) -> None:
+    """Assembly files still linked and their data, grouped by what keeps it in assembly."""
+    from rematch.integrate.data_left import data_left, render_report
+
+    s = _session()
+    conn = store.connect(s.db_path)
+    try:
+        report = data_left(s, conn, _echo_err)
+    finally:
+        conn.close()
+    typer.echo(render_report(report))
+    if json_out is not None:
+        json_out.write_text(json.dumps(dataclasses.asdict(report), indent=1), encoding="utf-8")
 
 
 @app.command("run")
@@ -619,7 +661,7 @@ def run_cmd(
         finally:
             fconn.close()
 
-    def integrate_ready() -> list[str]:
+    def integrate_ready(cancel: threading.Event) -> list[str]:
         from rematch.integrate.run import converted_tus, data_only_tus
 
         iconn = store.connect(s.db_path)
@@ -638,6 +680,7 @@ def run_cmd(
                 fix=fixer if fix else None,
                 fix_data=data_fixer if fix else None,
                 steps=jobs,
+                cancel=cancel,
             )
         finally:
             iconn.close()
@@ -730,12 +773,24 @@ def stuck_cmd(
     show: str | None = typer.Option(None, help="Print one function's best candidate and diff."),
     accept: str | None = typer.Option(None, help="Record a human fix for this function."),
     source: Path | None = typer.Option(None, help="The C file for --accept."),
+    demote: str | None = typer.Option(
+        None,
+        help="Send a matched, unintegrated function back to stuck (its TU integrates without it).",
+    ),
     limit: int = typer.Option(40, help="Rows to list."),
 ) -> None:
     """The review queue: failed and stuck functions, why they failed, human fixes (SPEC §8.4)."""
-    from rematch.live.stuck import accept_human, hint_tally, stuck_rows
+    from rematch.live.stuck import accept_human, demote_match, hint_tally, stuck_rows
 
     s = _session()
+    if demote:
+        conn = store.connect(s.db_path)
+        try:
+            ok, detail = demote_match(conn, demote)
+        finally:
+            conn.close()
+        typer.echo(f"{'DEMOTED' if ok else 'FAIL'} {demote}: {detail}")
+        raise typer.Exit(0 if ok else 1)
     if accept:
         if source is None:
             typer.echo("--accept needs --source FILE")
@@ -797,6 +852,232 @@ def data_check_cmd(
     text, code = data_check(sandbox, control)
     typer.echo(text)
     raise typer.Exit(code)
+
+
+@app.command(
+    "names-rename",
+    hidden=True,
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+)
+def names_rename_cmd(ctx: typer.Context, control: Path = typer.Option(...)) -> None:
+    """./rename inside a naming sandbox."""
+    from rematch.naming.session import rename_cli
+
+    text, code = rename_cli(control, list(ctx.args))
+    typer.echo(text)
+    raise typer.Exit(code)
+
+
+@app.command("names-check", hidden=True)
+def names_check_cmd(control: Path = typer.Option(...)) -> None:
+    """./check inside a naming sandbox."""
+    from rematch.naming.session import check_cli
+
+    text, code = check_cli(control)
+    typer.echo(text)
+    raise typer.Exit(code)
+
+
+@app.command("names")
+def names_cmd(
+    files: list[str] = typer.Argument(..., help="C files (repo paths) to name, in order."),
+    worktree: Path = typer.Option(..., help="Naming worktree (a branch of rematch/live)."),
+    model: str = typer.Option("sonnet"),
+    effort: str = typer.Option("high"),
+    start: str | None = typer.Option(None, help="Reset the worktree to this commit first."),
+    build_each: bool = typer.Option(
+        True, help="Build every version after each file (else once, after the last)."
+    ),
+) -> None:
+    """Naming pass: one agent session per file; each lands only if every hash still matches."""
+    import subprocess
+
+    from rematch.naming.session import build_problems, run_session
+
+    s = _session()
+    wt = worktree.resolve()
+    if start:
+        subprocess.run(["git", "-C", str(wt), "reset", "-q", "--hard", start], check=True)
+    conn = store.connect(s.db_path)
+    try:
+        for rel in files:
+            run_session(s, conn, wt, rel, model, effort, _echo_err, full_build=build_each)
+    finally:
+        conn.close()
+    if not build_each:
+        problems = build_problems(s, wt, _echo_err)
+        typer.echo("FAIL " + " | ".join(problems) if problems else "every hash matches")
+        raise typer.Exit(1 if problems else 0)
+
+
+@app.command("names-all")
+def names_all_cmd(
+    pool: Path = typer.Option(..., help="Directory for the session worktrees."),
+    workers: int = typer.Option(4, help="Sessions at once."),
+    model: str = typer.Option("sonnet"),
+    effort: str = typer.Option("high"),
+    build_every: int = typer.Option(6, help="Build every version after this many landings."),
+    limit: int = typer.Option(0, help="Name at most this many files (0: all)."),
+    files: list[str] = typer.Option(
+        [],
+        "--file",
+        help="Name these files (default: every C file with address-named functions, fewest first).",
+    ),
+    exclude: list[str] = typer.Option(
+        [], "--exclude", help="Skip files matching this glob (repeatable)."
+    ),
+) -> None:
+    """Naming pass in parallel: sessions land on the live worktree, verified by full builds."""
+    import fnmatch
+
+    from rematch.integrate.run import live_worktree
+    from rematch.naming.parallel import Driver, busy_files, named_files, placeholder_files
+
+    s = _session()
+    live = live_worktree(s)
+    conn = store.connect(s.db_path)
+    try:
+        busy = busy_files(conn)
+    finally:
+        conn.close()
+    done = set() if files else named_files(live)
+    todo = [
+        f
+        for f in (files or placeholder_files(live))
+        if f not in busy and f not in done and not any(fnmatch.fnmatch(f, g) for g in exclude)
+    ]
+    if limit:
+        todo = todo[:limit]
+    _echo_err(f"names-all: {len(todo)} file(s), {len(busy)} waiting for integration")
+    stats = Driver(
+        s, live, pool.resolve(), todo, model, effort, workers, build_every, _echo_err
+    ).run()
+    typer.echo(json.dumps(stats))
+
+
+@app.command("types-worklist")
+def types_worklist_cmd(
+    worktree: Path = typer.Option(..., help="The decompiled repo to scan."),
+    port: Path = typer.Option(..., help="TOML: the native build's clang setup."),
+    out: Path = typer.Option(..., help="Worklist JSON to write."),
+    keep_integer_shortening: bool = typer.Option(
+        False, help="Keep 64-to-32 narrowings of integers that hold no pointer."
+    ),
+) -> None:
+    """Sites where code keeps pointers in 32-bit integers, per C file (no tokens)."""
+    from rematch.naming import types64
+
+    config = types64.PortConfig.load(port)
+    found = types64.worklist(config, worktree.resolve(), keep_integer_shortening)
+    out.write_text(found.to_json(), encoding="utf-8")
+    typer.echo(
+        f"{found.total()} sites in {len(found.files)} files"
+        f" ({found.scanned} scanned, {len(found.errors)} with parse errors) -> {out}"
+    )
+
+
+@app.command("types-files")
+def types_cmd(
+    files: list[str] = typer.Argument(..., help="C files (repo paths) to type, in order."),
+    worktree: Path = typer.Option(..., help="Scratch or typing worktree."),
+    port: Path = typer.Option(..., help="TOML: the native build's clang setup."),
+    model: str = typer.Option("sonnet"),
+    effort: str = typer.Option("high"),
+    start: str | None = typer.Option(None, help="Reset the worktree to this commit first."),
+    build: bool = typer.Option(
+        True, help="Build every version before committing (else ./check alone decides)."
+    ),
+) -> None:
+    """Pointer typing, one file at a time; each commits only if ./check (and the builds) pass."""
+    import subprocess
+
+    from rematch.naming.session import run_session
+
+    s = _session()
+    wt = worktree.resolve()
+    if start:
+        subprocess.run(["git", "-C", str(wt), "reset", "-q", "--hard", start], check=True)
+    conn = store.connect(s.db_path)
+    try:
+        for rel in files:
+            result = run_session(
+                s,
+                conn,
+                wt,
+                rel,
+                model,
+                effort,
+                _echo_err,
+                full_build=build,
+                port_config=port.resolve(),
+            )
+            typer.echo(json.dumps(result))
+    finally:
+        conn.close()
+
+
+@app.command("types-all")
+def types_all_cmd(
+    pool: Path = typer.Option(..., help="Directory for the session worktrees."),
+    port: Path = typer.Option(..., help="TOML: the native build's clang setup."),
+    workers: int = typer.Option(4, help="Sessions at once."),
+    model: str = typer.Option("sonnet"),
+    effort: str = typer.Option("high"),
+    build_every: int = typer.Option(6, help="Build every version after this many landings."),
+    limit: int = typer.Option(0, help="Type at most this many files (0: all)."),
+    max_includers: int = typer.Option(
+        100, help="A session may change a header at most this many C files include."
+    ),
+    files: list[str] = typer.Option(
+        [], "--file", help="Type these files (default: every file with sites, fewest first)."
+    ),
+    exclude: list[str] = typer.Option(
+        [], "--exclude", help="Skip files matching this glob (repeatable)."
+    ),
+) -> None:
+    """Pointer typing in parallel: sessions land on the live worktree, verified by builds."""
+    import fnmatch
+
+    from rematch.integrate.run import live_worktree
+    from rematch.naming import types64
+    from rematch.naming.parallel import Driver, busy_files, named_files
+
+    s = _session()
+    live = live_worktree(s)
+    conn = store.connect(s.db_path)
+    try:
+        busy = busy_files(conn)
+    finally:
+        conn.close()
+    candidates = list(files)
+    if not candidates:
+        found = types64.worklist(types64.PortConfig.load(port), live)
+        done = named_files(live, "types64")
+        candidates = sorted(
+            (f for f in found.files if f.endswith(".c") and f not in done),
+            key=lambda f: (len(found.files[f]), f),
+        )
+    todo = [
+        f for f in candidates if f not in busy and not any(fnmatch.fnmatch(f, g) for g in exclude)
+    ]
+    if limit:
+        todo = todo[:limit]
+    _echo_err(f"types-all: {len(todo)} file(s), {len(busy)} waiting for integration")
+    stats = Driver(
+        s,
+        live,
+        pool.resolve(),
+        todo,
+        model,
+        effort,
+        workers,
+        build_every,
+        _echo_err,
+        label="types64",
+        port_config=port.resolve(),
+        max_includers=max_includers,
+    ).run()
+    typer.echo(json.dumps(stats))
 
 
 @app.command("lint")

@@ -32,6 +32,8 @@ def test_pick_order_prefers_nearly_done_tus_in_address_order(tmp_path: Path) -> 
     conn = _db(tmp_path)
     four = [Rung("m", "e")] * 4
     assert pick_order(conn, four, cooldown=0) == [(6, 0), (5, 0), (1, 0), (2, 0), (3, 0)]
+    conn.execute("UPDATE functions SET escalation = 2 WHERE id = 6")  # a retry: after the untried
+    assert [f for f, _ in pick_order(conn, four, 0)] == [5, 1, 2, 3, 6]
     conn.execute("UPDATE functions SET escalation = 4 WHERE id = 6")  # ladder exhausted
     assert [f for f, _ in pick_order(conn, four, 0)] == [5, 1, 2, 3]
 

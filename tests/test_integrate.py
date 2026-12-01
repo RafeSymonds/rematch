@@ -126,6 +126,18 @@ def test_compose_hoists_types_and_unifies_sibling_prototypes() -> None:
     assert definition_header("FuncB", b) == "void *FuncB(int x)"
 
 
+def test_a_data_sections_extern_reaches_every_piece() -> None:
+    # a data step moved a label into C and left `.extern` after it in .bss; code in a later
+    # piece still loads it
+    tu = TU.replace("\tldr r0, _0200001C ; =_02100000", "\tldr r0, _0200001C ; =gMoved")
+    tu = tu.replace("_0200001C: .word _02100000", "_0200001C: .word gMoved")
+    tu += "\n\t.bss\n\n_02100010:\n\t.space 4\n\n\t.extern gMoved\n"
+    parsed = parse_tu(tu)
+    texts = render_asm_pieces(parsed, plan_pieces("asm/foo.s", parsed, {"FuncB"}), set())
+    assert "\t.extern gMoved" in texts["asm/foo_02000010.s"]
+    assert texts["asm/foo.s"].count("\t.extern gMoved") == 1
+
+
 def test_indented_labels_are_exported() -> None:
     # A data label indented in the vanilla source must still be found and exported.
     tu = TU.replace("_02100000:\n\t.word 1, 2", "    _02100000:\n\t.word 1, 2")

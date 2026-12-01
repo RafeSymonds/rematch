@@ -1043,7 +1043,7 @@
     },
     {
       "id": "C86",
-      "text": "`memset(p, 0, 8);` is not expanded inline and compiles to a call, unlike `p[0] = 0; p[1] = 0;`.",
+      "text": "`memset(p, 0, N);` expands to an inline store loop only when memset is declared by the system `<string.h>` (ctx.h includes it); a memset declared in a user header compiles to a call.",
       "evidence": {
         "a": "#include \"types.h\"\nvoid *memset(void *, int, unsigned long);\nvoid t(int *p);\nvoid t(int *p) { memset(p, 0, 8); }\n",
         "b": "#include \"types.h\"\nvoid t(int *p);\nvoid t(int *p) { p[0] = 0; p[1] = 0; }\n",

@@ -20,7 +20,13 @@ from rematch.lint.readability import lint
 from rematch.session import Session
 from rematch.types.probe import measure, signature
 from rematch.types.provisional import TypesError, extract_block, parse_block
-from rematch.worker.invoke import InvokeConfig, InvokeResult, rate_limit_wait, run_worker
+from rematch.worker.invoke import (
+    InvokeConfig,
+    InvokeResult,
+    drop_sessions,
+    rate_limit_wait,
+    run_worker,
+)
 from rematch.worker.outcome import Classified, classify, note_bullets
 from rematch.worker.sandbox import FunctionRecord, SandboxOptions, build_sandbox, seal
 
@@ -146,6 +152,15 @@ def _run_segments(
     Turn and wall-time budgets carry over across segments. If the session can't be resumed,
     a fresh session continues in the same sandbox, where candidate.c and .history/ survive.
     """
+    try:
+        return _segments(cfg, sandbox, stream, spec, log)
+    finally:
+        drop_sessions(sandbox)
+
+
+def _segments(
+    cfg: InvokeConfig, sandbox: Path, stream: Path, spec: AttemptSpec, log: Log
+) -> tuple[InvokeResult, Totals]:
     gate = spec.gate or _NoGate()
     totals = Totals()
     prompt = (sandbox / "TASK.md").read_text(encoding="utf-8")

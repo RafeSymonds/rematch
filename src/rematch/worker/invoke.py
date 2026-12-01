@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import threading
@@ -34,6 +35,9 @@ ALLOWED_TOOLS = (
     "Write(SUMMARY.json)",
     "Bash(./check)",
 )
+# whole-file tasks (tu_fix, tu_data, type_merge) edit files of thousands of lines: they search
+FILE_TASK_TOOLS = "Read,Edit,Write,Bash,Grep,Glob"
+FILE_TASK_ALLOWED = (*ALLOWED_TOOLS, "Grep", "Glob")
 
 
 @dataclass(frozen=True)
@@ -49,6 +53,7 @@ class InvokeConfig:
     deny_read_roots: tuple[Path, ...]
     api_key: str = ""
     allowed_tools: tuple[str, ...] = ()  # default: ALLOWED_TOOLS (the decompilation worker)
+    tools: str = "Read,Edit,Write,Bash"
 
 
 @dataclass
@@ -81,6 +86,18 @@ class InvokeResult:
         return float(value) if isinstance(value, (int, float)) else None
 
 
+def session_dir(sandbox: Path) -> Path:
+    """Where Claude Code keeps the transcripts of sessions run in `sandbox`."""
+    home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    return home / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(sandbox.resolve()))
+
+
+def drop_sessions(sandbox: Path) -> None:
+    """Delete a finished attempt's Claude Code transcripts. They exist only to resume after a
+    rate limit; the attempt's stream log under REMATCH_VAR keeps the record."""
+    shutil.rmtree(session_dir(sandbox), ignore_errors=True)
+
+
 def deny_rule(path: Path) -> str:
     """`Read(//abs/path/**)`: the `//` prefix marks an absolute path in permission rules."""
     return f"Read(//{str(path.resolve()).lstrip('/')}/**)"
@@ -101,7 +118,7 @@ def worker_argv(cfg: InvokeConfig, prompt: str, resume: str | None = None) -> li
         "--append-system-prompt-file",
         str(cfg.system_prompt_file),
         "--tools",
-        "Read,Edit,Write,Bash",
+        cfg.tools,
         "--allowedTools",
         *(cfg.allowed_tools or ALLOWED_TOOLS),
         "--disallowedTools",
@@ -127,6 +144,11 @@ def worker_argv(cfg: InvokeConfig, prompt: str, resume: str | None = None) -> li
 
 def worker_env(cfg: InvokeConfig) -> dict[str, str]:
     env = dict(os.environ)
+    # a slow ./check must finish in the foreground: a backgrounded one leaves the session
+    # waiting on output it never reads (the CLI's default is 2 minutes)
+    limit = str(int(cfg.timeout_sec * 1000))
+    env.setdefault("BASH_DEFAULT_TIMEOUT_MS", limit)
+    env.setdefault("BASH_MAX_TIMEOUT_MS", limit)
     if cfg.auth_mode == "api":
         env["ANTHROPIC_API_KEY"] = cfg.api_key
     else:

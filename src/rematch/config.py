@@ -49,6 +49,8 @@ class Settings(BaseSettings):
     max_checks: int = Field(default=40, ge=1)
     stagnation_limit: int = Field(default=8, ge=1)
     attempt_timeout_sec: float = Field(default=1200, gt=0)
+    # whole-TU data sessions: one ./check compiles every version (and file) of a large TU
+    data_attempt_timeout_sec: float = Field(default=3600, gt=0)
     max_budget_usd_per_attempt: float = Field(default=3.00, gt=0)
     max_attempts_per_function: int = Field(default=4, ge=1)
     retry_cooldown_min: int = Field(default=240, ge=0)

@@ -1,4 +1,4 @@
-tu_fix_version: 1
+tu_fix_version: 3
 
 You are finishing a matching decompilation. {{ target_intro }} Several functions from one
 assembly file were each matched on their own: each compiled to exactly the original machine
@@ -20,6 +20,10 @@ Typical problems:
 Rules: only edit candidate.c. No inline asm, no #pragma, no new #include lines, no data
 definitions (data stays in the assembly file: declare it extern). Don't rewrite function
 bodies beyond what the fix needs.
+
+Run ./check exactly as `./check`: no `cd`, pipes, redirections or arguments (Bash runs
+nothing else, and any other command is denied). Search files with the Grep tool.
+
 
 ./check compiles the file for every version and prints each function's status, with a diff
 for any that no longer match. It prints MATCH when everything matches. Run it after each

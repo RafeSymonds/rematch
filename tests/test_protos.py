@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -160,3 +161,86 @@ def test_overrides_may_not_use_the_files_own_provisional_types() -> None:
     leaky = CANDIDATE.replace("void g(int x);", "void g(UnkStruct_0205 *p);")
     reason = private_types(extract(leaky), leaky)
     assert reason is not None and "UnkStruct_0205" in reason and "void *" in reason
+
+
+FAKE_CC = """#!/bin/sh
+# fails when the header declares f returning u32 and the source stores f in a table
+for a in "$@"; do
+  case "$a" in -I*) inc="${a#-I}";; -o) next=out;; *) [ "$next" = out ] && out="$a"; next=;;
+  esac
+  case "$a" in *.c) src="$a";; esac
+done
+if grep -q "u32 f(" "$inc/x.h" && grep -q "{ f," "$src"; then
+  echo "$src:3: illegal implicit conversion"; exit 1
+fi
+# a char return type changes the caller's code; anything else compiles the same
+if grep -q "char f(" "$inc/x.h"; then v=1; else v=0; fi
+printf 'int v = %d;\n' "$v" | clang -target armv5te-none-eabi -x c -c - -o "$out"
+"""
+
+
+@pytest.mark.skipif(shutil.which("clang") is None, reason="needs clang to make objects")
+def test_a_matching_override_that_breaks_a_c_user_is_rejected(tmp_path: Path) -> None:
+    from rematch.worker.check_entry import users_rejection
+    from rematch.worker.task import CompileSpec, Task
+
+    cc = tmp_path / "cc"
+    cc.write_text(FAKE_CC)
+    cc.chmod(0o755)
+    base = tmp_path / "headers" / "base"
+    (base / "include").mkdir(parents=True)
+    (base / "include" / "x.h").write_text("void f(void);\n")
+    control = tmp_path / "control"
+    (control / "users" / "src").mkdir(parents=True)
+    (control / "users" / "src" / "table.c").write_text('#include "x.h"\nT t[] = {\n{ f, 0 }};\n')
+    spec = CompileSpec(
+        file="src/a.c",
+        directory=str(tmp_path),
+        argv=[str(cc), f"-I{base / 'include'}", "-c", "src/a.c", "-o", "a.o"],
+        source_arg="src/a.c",
+        output="a.o",
+    )
+    task = Task(
+        symbol="f", target_symbol="f", tu="asm/a.s", module="main", mode="thumb", versions=[],
+        max_checks=5, stagnation_limit=5, toolchain_exec="", objdump="", compile_timeout=10,
+        protos_allowed=["f"], protos_users={"f": ["src/table.c"]}, users_compile=spec,
+        header_base=str(base), header_dirs=["include"],
+    )  # fmt: skip
+    work = tmp_path / "work"
+    reason = users_rejection(task, {"f": "u32 f(int a);"}, control, work)
+    assert reason is not None and "breaks src/table.c" in reason
+    assert "src/table.c:3: illegal implicit conversion" in reason
+    assert users_rejection(task, {"f": "void f(int a);"}, control, work) is None
+    assert users_rejection(task, {"f": "void f(void);"}, control, work) is None  # no edit
+    changed = users_rejection(task, {"f": "char f(void);"}, control, work)
+    assert changed is not None and "changes the compiled code of src/table.c" in changed
+
+
+def test_a_definition_decides_its_own_prototype_over_callers_blocks() -> None:
+    from rematch.integrate.run import piece_overrides
+
+    def block(*protos: str) -> str:
+        return "/* rematch:protos */\n" + "\n".join(protos) + "\n/* rematch:end-protos */\n"
+
+    sources = {
+        "caller": block("int f(int a, void *b);", "void g(u8 x);"),
+        "f": block("void f(int a, void *b);"),
+        "h": "void h(void) {}\n",  # defined here without a block: the header stays
+        "caller2": block("int h(int a);"),
+    }
+    out = piece_overrides(sources)
+    assert out == {"f": "void f(int a, void *b);", "g": "void g(u8 x);"}
+
+
+def test_only_optimization_pragmas_around_a_function_are_allowed() -> None:
+    from rematch.lint.readability import lint
+    from rematch.worker.check_entry import prefilter
+
+    low = (
+        "#pragma push\n#pragma optimization_level 2\n#pragma opt_common_subs off\n"
+        "#pragma opt_propagation off\n#pragma opt_rebuildlogicals off\n#pragma force_active on\n"
+        "void f(void) {}\n#pragma pop\n"
+    )
+    assert not lint(low).fail and prefilter(low, "f") is None
+    assert lint("#pragma thumb off\nvoid f(void) {}\n").fail
+    assert prefilter("#pragma thumb off\nvoid f(void) {}\n", "f") is not None

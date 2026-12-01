@@ -62,6 +62,9 @@ def tidy_errors(output: str) -> tuple[str, ...]:
     return tuple(keep)
 
 
+WRAPPER_RETRIES = 3
+
+
 def compile_candidate(
     entry: CompileEntry,
     runner: ToolchainRunner,
@@ -69,17 +72,24 @@ def compile_candidate(
     output: Path,
     timeout: float,
 ) -> CompileResult:
-    """Compile `source` to `output` with `entry`'s argv, cwd = its build directory."""
-    output.unlink(missing_ok=True)
+    """Compile `source` to `output` with `entry`'s argv, cwd = its build directory. A crash of
+    the compiler's wrapper itself (`die: ...`, under heavy load) is retried, not reported."""
     argv = entry.with_io(source, output)
     start = time.perf_counter()
-    try:
-        result = runner.run(argv, cwd=entry.directory, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return CompileResult(
-            False, output, (f"compile timed out after {timeout:g} s",), time.perf_counter() - start
-        )
-    seconds = time.perf_counter() - start
-    ok = result.returncode == 0 and output.is_file()
-    errors = () if ok else tidy_errors(result.stdout + "\n" + result.stderr)
-    return CompileResult(ok, output, errors, seconds)
+    for attempt in range(WRAPPER_RETRIES + 1):
+        output.unlink(missing_ok=True)
+        try:
+            result = runner.run(argv, cwd=entry.directory, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return CompileResult(
+                False,
+                output,
+                (f"compile timed out after {timeout:g} s",),
+                time.perf_counter() - start,
+            )
+        ok = result.returncode == 0 and output.is_file()
+        errors = () if ok else tidy_errors(result.stdout + "\n" + result.stderr)
+        if ok or not any(e.startswith("die:") for e in errors) or attempt == WRAPPER_RETRIES:
+            break
+        time.sleep(2 * (attempt + 1))
+    return CompileResult(ok, output, errors, time.perf_counter() - start)

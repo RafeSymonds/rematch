@@ -80,7 +80,7 @@
 - With a call inline, `k(0, f() + x)` and `k(0, x + f())` both put `x` first (`adds r1, r4, r1`), while after `int v = f();` writing `v + x` puts the call result first (`adds r1, r1, r4`).
 - A global's halfword member past the Thumb immediate range splits between literal and offset (`extern S g; return g.f;` with `u16 f` at 0x58 emits `ldr r0, =g+0x40; ldrh r0, [r0, #24]`), so plain member access matches a `sym+0x40` literal.
 - `if (a == s->x) s->x = c - 1; else s->x--;` emits a separate subtract and store in each branch, while `s->x = (a == s->x ? c : s->x) - 1;` selects the value first and shares one `subs`/`str`.
-- `memset(p, 0, 8);` is not expanded inline and compiles to a call, unlike `p[0] = 0; p[1] = 0;`.
+- `memset(p, 0, N);` expands to an inline store loop only when memset is declared by the system `<string.h>` (ctx.h includes it); a memset declared in a user header compiles to a call.
 - Repeated soft-float expressions are recomputed (`k((int)(a * a), (int)(a * a));` calls `_fmul` twice, also when a macro repeats its argument), while `float s = a * a;` computes it once.
 - Statement order sets load order separately from declaration order: `int *p; int n = s->n; p = s->a;` loads `n` first, while `int *p = s->a; int n = s->n;` loads `p` first.
 - Returning a `u32` value from a `u8` function (`u8 t(S *s) { return s->f; }`) adds `lsls #24; lsrs #24`, so a bare `ldr r0` before the return suggests a wider return type.

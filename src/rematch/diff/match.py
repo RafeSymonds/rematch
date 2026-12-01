@@ -95,6 +95,17 @@ def function_view(
     return FunctionView(name, sym.size, bytes(code), ordered)
 
 
+def with_aliases(view: FunctionView, aliases: dict[str, str]) -> FunctionView:
+    """`view` with relocation targets renamed through `aliases` (another name for the same
+    address, e.g. `table+0x3` for a label the assembly put inside `table`)."""
+    if not aliases:
+        return view
+    relocs = tuple(
+        RelocEntry(r.offset, r.kind, aliases.get(r.target, r.target)) for r in view.relocs
+    )
+    return FunctionView(view.name, view.size, view.code, relocs)
+
+
 def binary_match(target: FunctionView, candidate: FunctionView) -> MatchResult:
     reasons: list[str] = []
     if target.size != candidate.size:

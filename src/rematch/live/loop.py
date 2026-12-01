@@ -144,7 +144,9 @@ ERROR_STREAK_STOP = 25  # consecutive errored attempts that stop launches
 def pick_order(
     conn: sqlite3.Connection, rungs: list[Rung], cooldown: float
 ) -> list[tuple[int, int]]:
-    """(function id, rung) in work order: TUs with the fewest unmatched functions first."""
+    """(function id, rung) in work order: lower rungs first (untried before retries, so the
+    expensive last rungs wait until the cheap work is done), then TUs with the fewest unmatched
+    functions."""
     ready_before = _iso(datetime.now(UTC) - timedelta(seconds=cooldown))
     rows = conn.execute(
         "SELECT f.id, f.escalation, f.n_insns, f.status FROM functions f"
@@ -153,7 +155,8 @@ def pick_order(
         "   ON t.tu_path = f.tu_path"
         " WHERE f.source_kind = 'asm' AND (f.status = 'untried'"
         "   OR (f.status = 'failed' AND f.escalation < ? AND f.updated_at < ?))"
-        " ORDER BY t.left, f.tu_path, f.address",
+        " ORDER BY CASE WHEN f.status = 'untried' THEN 0 ELSE f.escalation END, t.left,"
+        " f.tu_path, f.address",
         (len(rungs), ready_before),
     ).fetchall()
     return [
@@ -224,7 +227,7 @@ def run_live(
     max_attempts: int | None,
     until: datetime | None,
     integrate_every: int,
-    integrate_fn: Callable[[], list[str]] | None,
+    integrate_fn: Callable[[threading.Event], list[str]] | None,
     log: Log,
 ) -> LoopStats:
     rungs = ladder(s)
@@ -248,10 +251,16 @@ def run_live(
     stop = threading.Event()
     done_heartbeat = threading.Event()
 
+    asked_to_stop = threading.Event()
+
     def on_sigint(signum: int, frame: object) -> None:
         if stop.is_set():
             raise KeyboardInterrupt
-        log("stopping: no new attempts; waiting for running ones (Ctrl-C again to abort)")
+        log(
+            "stopping: no new attempts or integration batches; waiting for running ones"
+            " (Ctrl-C again to abort)"
+        )
+        asked_to_stop.set()
         stop.set()
 
     previous = signal.signal(signal.SIGINT, on_sigint)
@@ -276,7 +285,7 @@ def run_live(
         if integrate_fn is None:
             return
         try:
-            stats.integrated += integrate_fn()
+            stats.integrated += integrate_fn(stop)
         except Exception as exc:  # integration problems must not stop matching
             if "another integration holds" in str(exc):
                 if not lock_noted.is_set():  # another process lands; the next cycle retries
@@ -347,7 +356,22 @@ def run_live(
                     if max_attempts is not None and stats.launched >= max_attempts:
                         break
                 if not running:
-                    break
+                    # nothing left to attempt: keep landing what matched (human fixes keep
+                    # arriving) until a pass lands nothing, or the run is told to stop
+                    timed_out = until is not None and datetime.now(UTC) >= until
+                    if integrate_fn is None or stop.is_set() or timed_out:
+                        break
+                    if integrating is not None and integrating.is_alive():
+                        integrating.join()
+                    before = len(stats.integrated)
+                    integrate_bg()
+                    since_integration = 0
+                    if lock_noted.is_set():
+                        stop.wait(60)  # another process is landing; try again shortly
+                        continue
+                    if len(stats.integrated) == before:
+                        break
+                    continue
                 finished, _ = wait(list(running), timeout=5, return_when=FIRST_COMPLETED)
                 for fut in finished:
                     fid = running.pop(fut)
@@ -379,7 +403,8 @@ def run_live(
                     integrating.start()
         if integrating is not None:
             integrating.join()
-        if integrate_fn is not None and since_integration:
+        if integrate_fn is not None and since_integration and not asked_to_stop.is_set():
+            stop.clear()  # a time or attempt limit ended launches: land what matched
             integrate_bg()
     finally:
         done_heartbeat.set()

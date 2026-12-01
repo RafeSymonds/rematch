@@ -109,9 +109,16 @@ def parse_tu(text: str) -> ParsedTU:
                     prefix.append(line)
             else:
                 raise SplitError(f"line {i}: {stripped!r} in .text outside a function")
+        elif _REFERENCE.match(line) and not in_comment:
+            header.append(line)  # a data section's reference may be used by any piece's code
         else:
             segments[-1].lines.append(line)
     return ParsedTU(header, segments)
+
+
+def text_only(parsed: ParsedTU) -> ParsedTU:
+    """The TU without its data sections (its data is in C already)."""
+    return ParsedTU(parsed.header, [seg for seg in parsed.segments if seg.is_text])
 
 
 def _addr_name(stem: str, f: AsmFunction) -> str:
@@ -185,9 +192,13 @@ def used_tokens(lines: list[str]) -> set[str]:
 
 
 def render_asm_pieces(
-    parsed: ParsedTU, pieces: list[Piece], c_undefined: set[str]
+    parsed: ParsedTU,
+    pieces: list[Piece],
+    c_undefined: set[str],
+    external: set[str] | None = None,
 ) -> dict[str, str]:
-    """Text of every assembly piece. `c_undefined` is every symbol the C pieces reference."""
+    """Text of every assembly piece. `c_undefined` is every symbol the C pieces reference;
+    `external` names labels of the TU that no piece planned here defines (data already in C)."""
     bodies = {p.path: _body(parsed, p) for p in pieces if p.kind == "asm"}
     defs = {path: defined_labels(body) for path, body in bodies.items()}
     c_defs = {name for p in pieces if p.kind == "c" for name in p.functions}
@@ -195,6 +206,7 @@ def render_asm_pieces(
     for path, body in bodies.items():
         used = used_tokens(body)
         elsewhere = set().union(*(d for q, d in defs.items() if q != path)) | c_defs
+        elsewhere |= external or set()
         imports = sorted((used & elsewhere) - defs[path])
         wanted = c_undefined.union(*(used_tokens(b) for q, b in bodies.items() if q != path))
         exports = sorted(defs[path] & wanted)

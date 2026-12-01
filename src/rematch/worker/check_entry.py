@@ -21,7 +21,13 @@ from rematch.context.protos import (
 )
 from rematch.context.protos import extract as extract_protos
 from rematch.diff.hints import hints
-from rematch.diff.match import FunctionView, RelocEntry, binary_match, function_view
+from rematch.diff.match import (
+    FunctionView,
+    RelocEntry,
+    binary_match,
+    function_view,
+    with_aliases,
+)
 from rematch.diff.objdump_backend import Line, disassemble, run_objdump
 from rematch.diff.render import VersionResult, display_score, render_match, render_result
 from rematch.diff.score import align, score
@@ -38,7 +44,13 @@ EXIT_MATCH, EXIT_NO_MATCH, EXIT_STOP = 0, 1, 3
 
 _FORBIDDEN = (
     (re.compile(r"\b__asm\b|\basm\b"), "inline asm"),
-    (re.compile(r"^\s*#\s*pragma\b", re.MULTILINE), "#pragma"),
+    (
+        re.compile(
+            r"^\s*#\s*pragma\b(?!\s+(?:push|pop|optimization_level\s+(?:\d|reset)|opt_[a-z_]+\s+(?:on|off|reset)|force_active\s+(?:on|off|reset)|explicit_zero_data\s+(?:on|off|reset))\s*$)",
+            re.MULTILINE,
+        ),
+        "#pragma",
+    ),
 )
 _INCLUDE = re.compile(r'^\s*#\s*include\s*(?P<what>[<"][^>"]*[>"])', re.MULTILINE)
 _COMMENTS = re.compile(r"/\*.*?\*/|//[^\n]*", re.DOTALL)
@@ -133,6 +145,50 @@ def private_types(protos: dict[str, str], candidate: str) -> str | None:
         " goes into a shared header. Use a type ctx.h declares (void * for an unknown struct)"
         " in both the prototype and the definition, and cast in the body."
     )
+
+
+def users_rejection(task: Task, protos: dict[str, str], control: Path, work: Path) -> str | None:
+    """Reason to reject a matching candidate whose overrides break C files that use the
+    redeclared functions (SPEC §6.4), or None."""
+    from rematch.integrate.headers import code_change, header_edits, relabel, with_edits
+
+    names = [n for n in protos if task.protos_users.get(n)]
+    if not names or task.users_compile is None or not task.header_base:
+        return None
+    base = Path(task.header_base)
+    edits = header_edits(base, task.header_dirs, {n: protos[n] for n in names})
+    if not edits:
+        return None
+    edited = str(with_edits(base, edits))
+    argv = [a.replace(str(base), edited) for a in task.users_compile.argv]
+    entry = task.users_compile.model_copy(update={"argv": argv}).entry()
+    committed = task.users_compile.entry()
+    runner = ToolchainRunner.from_spec(task.toolchain_exec)
+    work.mkdir(parents=True, exist_ok=True)
+    for i, path in enumerate(sorted({f for n in names for f in task.protos_users[n]})):
+        src = work / f"user{i}_{Path(path).name}"
+        src.write_text((control / "users" / path).read_text(encoding="utf-8"), encoding="utf-8")
+        compiled = compile_candidate(
+            entry, runner, src, src.with_suffix(".o"), task.compile_timeout * 4
+        )
+        used = ", ".join(n for n in names if path in task.protos_users[n])
+        if not compiled.ok:
+            return (
+                f"the code matches, but the rematch:protos prototype of {used} breaks {path},"
+                f" which uses it: {relabel(compiled.errors, src, path)}. Keep the prototype"
+                " compatible with that use (its return type, and its parameters where C calls"
+                " it), or drop the override"
+            )
+        changed = code_change(
+            committed, runner, src, src.with_suffix(".o"), task.compile_timeout * 4
+        )
+        if changed:
+            return (
+                f"the code matches, but the rematch:protos prototype of {used} changes the"
+                f" compiled code of {path}, which uses it ({changed}). Keep the types that file"
+                " sees (return type and parameters), or drop the override"
+            )
+    return None
 
 
 def keep_reference(candidate: str, symbol: str) -> str:
@@ -259,7 +315,14 @@ def evaluate(
         if clines is None:
             return None, [f"{task.symbol} was not emitted by the compiler"], []
         tlines, tview = load_target(control or sandbox, vt.version)
-        m = binary_match(tview, function_view(cobj, task.symbol, clines, task.symbol))
+        # a reference to the function itself reads `<self>` on one side and its name (from
+        # the assembly's pool words) on the other
+        tview = with_aliases(tview, {task.target_symbol: "<self>"})
+        cview = with_aliases(
+            function_view(cobj, task.symbol, clines, task.symbol),
+            {**task.reloc_aliases, task.symbol: "<self>"},
+        )
+        m = binary_match(tview, cview)
         ops = align(tlines, clines)
         results.append(
             VersionResult(
@@ -308,6 +371,14 @@ def run_check(
 
     current = min(display_score(r) for r in results)
     matched = all(r.match for r in results)
+    if matched and task.protos_users:
+        broken = users_rejection(
+            task, extract_protos(candidate), control, sandbox / HISTORY / "build" / "users"
+        )
+        if broken is not None:
+            result = CheckResult(n, "rejected", 0.0, False, 0.0, reason=broken)
+            text = f"check {n}/{task.max_checks} | REJECTED: {broken}"
+            return _finish(sandbox, task, state, result, text, start, json_out)
     result = CheckResult(
         n,
         "match" if matched else "nonmatch",

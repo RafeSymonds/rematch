@@ -36,6 +36,9 @@ class VersionDef(BaseModel):
     rom: str
     sha1: str = Field(pattern=r"^[0-9a-f]{40}$")
     build_dir: str | None = None  # Phase 1: holds compile_commands and the map file
+    # Checksum lists (repo paths) of the build's output binaries, as `<sha1> *<path>` lines with
+    # paths relative to build_dir. When a build's hash is wrong, they say which binary differs.
+    checksums: list[str] = []
 
     @field_validator("rom", "build_dir")
     @classmethod
@@ -111,6 +114,10 @@ class WorkerSection(_Section):
     # when the target's headers set another one, e.g. {arm = ["#pragma thumb off",
     # "#pragma thumb on"]}. Used by the check and by integrated C pieces.
     mode_wrap: dict[str, tuple[str, str]] = {}
+    # (prologue, epilogue) lines that keep a function nothing references from being
+    # dead-stripped by the linker once it is C, e.g. ["#pragma force_active on",
+    # "#pragma force_active reset"]. Assembly keeps a TU's code whole; C pieces do not.
+    keep_wrap: tuple[str, str] = ("", "")
 
 
 class ContextSection(_Section):
@@ -123,6 +130,11 @@ class NamingSection(_Section):
     # str.format templates; fields: address (int), overlay (int, overlays only), module (str).
     anonymous: str = "sub_{address:08X}"
     overlay_anonymous: str = "sub_{address:08X}"
+    # Extra libclang arguments for the naming pass's rename tool (target triple, system headers
+    # the compiler supplies); "{worktree}" is replaced by the worktree being renamed.
+    clang_args: list[str] = []
+    # files the build turns into C (data templates): symbol and field renames reach them too
+    template_globs: list[str] = []
 
 
 class TargetDef(BaseModel):

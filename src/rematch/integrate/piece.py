@@ -12,7 +12,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from rematch.diff.match import binary_match, function_view
+from rematch.diff.match import binary_match, function_view, with_aliases
 from rematch.diff.objdump_backend import disassemble, run_objdump
 from rematch.diff.render import render_diff
 from rematch.diff.score import align, score
@@ -48,6 +48,8 @@ class PieceSpec:
     max_checks: int = 40
     # types step: the piece passes only with fewer provisional typedefs than this (SPEC §16.2)
     types_below: int | None = None
+    # another name for a target relocation's address (`table+0x80` for a label inside table)
+    reloc_aliases: dict[str, str] = field(default_factory=dict)
 
     def save(self, control: Path) -> None:
         control.mkdir(parents=True, exist_ok=True)
@@ -158,7 +160,13 @@ def check_source(spec: PieceSpec, control: Path, source: str, work: Path) -> Pie
             if name not in clines or obj.function(name) is None:
                 worst[name] = FunctionStatus(name, False, 0.0, [f"{version}: not emitted"])
                 continue
-            m = binary_match(tview, function_view(obj, name, clines[name], name))
+            # a function naming itself: `<self>` on both sides, as the worker check compares
+            tview = with_aliases(tview, {name: "<self>"})
+            cview = with_aliases(
+                function_view(obj, name, clines[name], name),
+                {**spec.reloc_aliases, name: "<self>"},
+            )
+            m = binary_match(tview, cview)
             ops = align(tlines, clines[name])
             st = FunctionStatus(name, m.match, score(ops, len(tlines), len(clines[name])))
             if not m.match:

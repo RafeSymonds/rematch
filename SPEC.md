@@ -200,6 +200,7 @@ This repo is target-agnostic: no game names, target paths, host names or persona
 | `MAX_CHECKS` | `40` | Enforced by `./check` |
 | `STAGNATION_LIMIT` | `8` | Consecutive checks without a new best score |
 | `ATTEMPT_TIMEOUT_SEC` | `1200` | Wall clock. SIGINT, then SIGTERM after 30 s. |
+| `DATA_ATTEMPT_TIMEOUT_SEC` | `3600` | Wall clock of a `tu_data` session (a large TU's ./check compiles every version and file). The worker's Bash timeout is set to the attempt's, so ./check never moves to the background. A TU's next attempt starts from the candidate.c its last unmatched attempt ended with. |
 | `MAX_BUDGET_USD_PER_ATTEMPT` | `3.00` | API mode only (`--max-budget-usd`) |
 | `MAX_ATTEMPTS_PER_FUNCTION` | `4` | Before status `stuck` |
 | `RETRY_COOLDOWN_MIN` | `240` | |
@@ -645,6 +646,8 @@ Runs only in `LIVE_WORKTREE` (a worktree of the target on branch `rematch/live`)
 
 **Types (`integrate --types`, §16.2).** In a fully converted TU, each C piece with two or more provisional typedefs gets a `type_merge` attempt (sandbox as for `tu_fix`; ./check is the piece check plus the typedef count). The agent merges typedefs that describe the same object into one TU-local typedef, keeping an existing name and every field's offset and width. A source whose functions all still match and that has fewer provisional typedefs is stored (`piece_sources`, kind `types`) and lands through the batch flow. This runs before the data step, while the pieces are still the function pieces.
 
+**Data beside stuck functions.** When every function of a TU that isn't integrated is stuck, `tu_data` moves only the data: a new `src/<stem>_data.c`, listed last among the TU's pieces, holds it, and the assembly piece keeps its functions (it is removed if it has none). Labels the TU's code refers to from any piece must stay global; the assembly piece declares them `.public` and exports what the data points to. Later function steps keep the data file and render assembly pieces without data. `integrate --data --dry-run` lists eligible TUs. `rematch data-left` reports the data still in assembly. A data-only file's layout is computable (`integrate/data_order.py`, measured on mwcc): the compiler heapsorts its objects by size, from a list of the uninitialized ones in definition order followed by the initialized ones in reverse definition order; objects something in the file refers to (data, code, or an unused static table), unless they are one-dimensional byte arrays, share one section created at the first one's turn, and every other object gets its own section, which the linker starts 4-aligned. The check therefore prints the definition order that yields the target's order, and where sizes go down (data from several original files) it asks for `/* rematch: next file */` lines; each such file becomes `src/<stem>_data_<n>.c`, compiled separately and laid out in order.
+
 **Data (`tu_data`, `integrate --data`).** A TU whose functions are all integrated and whose pieces are exactly one data-only assembly piece and one C file gets a `tu_data` step: one C file that defines the functions and the data replaces both. The check (`integrate/data_check.py`) compiles the file per version and compares it against the vanilla assembly object of the TU:
 - every function as in step 5, at its original offset;
 - dead stripping as the linker does it: a data section that no code, no live data and no exported label refers to is dropped (mwcc gives data no function refers to a section of its own), and the check names its symbols; the fix is usually a constant-index read where the code uses the value, which mwcc folds to the same instructions;
@@ -717,6 +720,7 @@ rematch attempt FUNCTION [--model M --effort E] --yes          # one live attemp
 rematch bench --n N --seed S [--pool clean|contaminated] [--workers W] [--model M --effort E] --yes
 rematch run --workers W [--max-attempts K] [--until HH:MM] [--finish] [--no-publish]   # live loop; --finish adds the types and data steps (one prepare pool with the function step, new functions first; a converted TU gets the types step, then the data step once types have nothing to land); then publish (§10.1)
 rematch publish [--branch B] [--remote R] [--dry-run]          # merge rematch/live into MERGE_BRANCH, push to PUSH_REMOTE
+rematch data-left [--json PATH]   # assembly data still linked, grouped: stuck functions, failed moves, other
 rematch integrate [--tu TU | --ready | --types | --data | --verify-branch [--since SHA]] [--fix --yes]   # --types: merge provisional types; --data: tu_data step; --verify-branch: rebuild each rematch/live commit after the last verified one (REMATCH_VAR/verified), check hashes
 rematch types merge [--module M] [--layout]      # dry run: module-scoped clusters of provisional types and the evidence (§16.2)
 rematch report [--run ID | --last] [--compare ID]
@@ -727,6 +731,8 @@ rematch learnings verify [--retire] # re-run every rule's evidence (no tokens)
 rematch try A.c B.c --control DIR   # the curation agent's ./try
 rematch types list | show NAME | merge [--cluster ID] [--tu TU]   # type recovery (§16.2)
 rematch names review                # interactive accept/reject of name proposals (§16.5)
+rematch types-worklist              # 64-bit pointer sites per C file (§16.6)
+rematch types-files / types-all     # pointer-typing sessions (§16.6)
 rematch sync-upstream
 ```
 
@@ -812,6 +818,15 @@ Human-C bench targets see the target's real headers, which already contain the t
 ### 16.5 Naming pass (Phase 5)
 
 Names don't change code bytes, but they make the source useful. A cheaper model proposes names for functions, shared types and fields from evidence: string contents, callee names, constants, and reference-repo equivalents (§16.3). Proposals go to `name_proposals` with their evidence. A human accepts or rejects them (`rematch names review`). Accepted renames are applied on `rematch/live` by the integrator, followed by the usual build of every version and hash check, because symbol renames touch every caller. Nothing is renamed automatically.
+
+### 16.6 Pointer typing for 64-bit hosts (Phase 5)
+
+Decompiled C often keeps pointers in 32-bit integers. A typing session retypes those declarations so a 64-bit host build keeps the values, without changing any compiled code.
+
+- **Sites** come from host clang (`-fsyntax-only` with the int/pointer conversion and `-Wshorten-64-to-32` warnings) using the include setup of a native build of the target. `--port FILE` is a TOML with `compile_db`, `entry` (the entry whose flags are the template), `reroot` (path prefixes pointed at `{worktree}`, first match wins), `files` (git pathspecs) and optionally `pointer_ints`: a 64-to-32 narrowing is a site only when the source is one of those types. `rematch types-worklist --worktree W --port F --out J` writes the sites per C file; a header's site is listed once.
+- **Session** (`rematch types-files FILES --worktree W --port F`; prompt `tu_types64.md`): like a naming session, without `./rename`. The agent may edit its C file, headers, and in other C files the calls and definitions of a function it retypes and the declarations that store or pass on a retyped value. `uintptr_t`/`intptr_t` are allowed where a number is an address or a field carries a pointer or a number; where a multi-attribute getter returns `uintptr_t` and the case at a site returns a number, an explicit integer cast is allowed (prompt v4). A file with no sites gets no session. Attempts are stored with `task_kind = 'naming'` and run config key `tu_types64`.
+- **`./check`** refuses new or deleted files, then compiles the session file, every other C file it changed and every C file that includes a changed header, each with its own compile entry, against the starting headers of the whole tree and now, and requires identical objects (two compiles at once, stopping at the first difference). Starting objects are cached under the work directory per (starting commit, file) and shared by sessions; the cache can be deleted between runs. It refuses headers with more than `--max-includers` includers (default 100). Includers without a compile entry, or that did not compile at the start, are left to the full build. It lists the sites left.
+- **Landing** requires the check, fewer sites in the file's scan than at the start, and every version's hash. `rematch types-all --pool D --port F` runs sessions with the naming pass's parallel driver; commits are `types64: <file>`.
 
 ---
 

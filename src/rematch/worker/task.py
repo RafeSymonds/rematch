@@ -71,6 +71,16 @@ class Task(BaseModel):
     # Of those, functions C files call: they compiled against the header's parameters, so an
     # override may change only the return type.
     protos_keep_params: list[str] = []
+    # C files on rematch/live naming each of those functions (snapshots in control/users/): a
+    # matching candidate's overrides must leave them compiling. `users_compile` is a C compile
+    # entry whose header -I flags point at `header_base`, a copy of rematch/live's headers.
+    # candidate relocation target -> the target's name for the same address: the assembly may
+    # label bytes inside another object (`tbl+0x3` is `label_X`)
+    reloc_aliases: dict[str, str] = {}
+    protos_users: dict[str, list[str]] = {}
+    users_compile: CompileSpec | None = None
+    header_base: str = ""
+    header_dirs: list[str] = []
 
     def save(self, sandbox: Path) -> None:
         (sandbox / TASK_FILE).write_text(self.model_dump_json(indent=2) + "\n", encoding="utf-8")

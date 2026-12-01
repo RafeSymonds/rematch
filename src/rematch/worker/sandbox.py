@@ -20,7 +20,13 @@ from rematch.context.header_index import HeaderIndex
 from rematch.context.m2c import apply_prototype, m2c_asm, run_m2c
 from rematch.diff.match import function_view
 from rematch.diff.objdump_backend import Line, disassemble, run_objdump
-from rematch.integrate.headers import committed_headers, rewrite_includes
+from rematch.integrate.headers import (
+    c_users,
+    committed_headers,
+    compile_spec,
+    live_text,
+    rewrite_includes,
+)
 from rematch.integrate.labels import LabelError, label_table
 from rematch.integrate.labels import pool_names as label_pool_names
 from rematch.inventory import asm_parser, link_order
@@ -266,6 +272,33 @@ def _vanilla_lines(
     return obj, lines
 
 
+ALIAS_SPAN = 0x400  # how far before a label another label may start and still contain it
+
+
+def reloc_aliases(labels: dict[str, list[tuple[int, str]]], targets: list[str]) -> dict[str, str]:
+    """`<label>+0x<d>` (or a bare label) -> the target's name for that address, for every data
+    label of the TU at most ALIAS_SPAN before each target relocation's location."""
+    where: dict[str, tuple[str, int]] = {}
+    for kind, rows in labels.items():
+        if kind.startswith(".text"):
+            continue
+        for off, name in rows:
+            where.setdefault(name, (kind, off))
+    out: dict[str, str] = {}
+    for target in targets:
+        base, _, rest = target.partition("+")
+        if base not in where:
+            continue
+        kind, off = where[base]
+        loc = off + (int(rest, 16) if rest else 0)
+        for o, name in labels.get(kind, []):
+            if loc - ALIAS_SPAN <= o <= loc:
+                alias = name if o == loc else f"{name}+{loc - o:#x}"
+                if alias != target:
+                    out.setdefault(alias, target)
+    return out
+
+
 def _vanilla_object(objdump: str, path: Path) -> tuple[ObjectFile, str]:
     """The vanilla object and its objdump listing, read once per file version: every function
     of a TU reads the same object, and an assembly TU's object can hold hundreds."""
@@ -439,6 +472,31 @@ def build_sandbox(
         [] if opts.bench or fn.source_kind != "asm" else [symbol, *asm_only(s, sorted(called))]
     )
     keep_params = [n for n in protos_allowed if called_from_c(s, n)]
+    aliases: dict[str, str] = {}
+    if fn.source_kind == "asm":
+        try:
+            first_db = CompileDB.load(
+                s.definition.build_dir(s.worktree, versions[0]) / build.compile_commands,
+                s.worktree,
+            )
+            pool = [ln.reloc for ln in primary_lines if ln.mnemonic == ".word" and ln.reloc]
+            aliases = reloc_aliases(label_table(s, first_db.entry(fn.tu_path)), pool)
+        except (LabelError, OSError, subprocess.SubprocessError):
+            aliases = {}
+    users = c_users(s, protos_allowed)
+    header_base = committed_headers(s) if users else None
+    users_compile = None
+    if header_base is not None:
+        live = s.settings.live_worktree
+        assert live is not None
+        for path in sorted({f for files in users.values() for f in files}):
+            (control / "users" / path).parent.mkdir(parents=True, exist_ok=True)
+            (control / "users" / path).write_text(live_text(live, path), encoding="utf-8")
+        users_compile = CompileSpec.model_validate(
+            compile_spec(s, version_tasks[0].compile.entry(), header_base)
+        )
+    else:
+        users = {}
     shown = FunctionRecord(
         fn.id, symbol, fn.address, fn.module, fn.tu_path, fn.source_kind, fn.mode, fn.version_cond
     )
@@ -504,6 +562,7 @@ def build_sandbox(
                 learnings=inline,
                 protos_allowed=protos_allowed,
                 keep_params=keep_params,
+                protos_users=sorted(users),
             ),
             encoding="utf-8",
         )
@@ -525,6 +584,11 @@ def build_sandbox(
         epilogue=wrap[1],
         protos_allowed=protos_allowed,
         protos_keep_params=keep_params,
+        protos_users=users,
+        reloc_aliases=aliases,
+        users_compile=users_compile,
+        header_base=str(header_base or ""),
+        header_dirs=list(build.header_dirs),
     )
     task.save(control)
     return task

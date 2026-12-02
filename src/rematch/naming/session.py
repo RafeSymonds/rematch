@@ -39,6 +39,10 @@ SPEC = "names.json"
 LOG = "renames.jsonl"
 PROMPT_VERSION = 3
 TYPES_PROMPT_VERSION = 4
+CALLS_PROMPT_VERSION = 1
+DECLS_PROMPT_VERSION = 1
+VIEWS_PROMPT_VERSION = 1
+RETURNS_PROMPT_VERSION = 1
 HEADER_EXTS = ("h", "inc", "naix")  # what C files include
 MAX_COMPILED = 400  # touched C files ./check compiles; the final build covers the rest
 CHECK_JOBS = 2  # compiles at once per ./check (sessions run side by side)
@@ -409,10 +413,11 @@ def check_types(spec: NamesSpec, control: Path) -> tuple[str, int]:
     done = len(entries) - sum(1 for _, f in results.values() if f)
     tail = f" ({len(unbuilt)} includers are left to the full build)" if unbuilt else ""
     sites = session_sites(spec)
+    what = types64.PortConfig.load(Path(spec.port_config)).kind.site
     return (
         f"OK: {done} file(s) compile to identical code{tail}"
         f" in {time.monotonic() - started:.0f}s\n"
-        f"{len(sites)} pointer site(s) left:\n{_site_lines(sites)}"
+        f"{len(sites)} {what}(s) left:\n{_site_lines(sites)}"
     ).rstrip(), 0
 
 
@@ -474,9 +479,11 @@ def _task_md(rel: str, functions: list[str], max_checks: int) -> str:
     )
 
 
-def _types_task_md(rel: str, sites: list[types64.Site], max_checks: int) -> str:
+def _types_task_md(
+    rel: str, sites: list[types64.Site], max_checks: int, check: types64.Check = types64.POINTERS
+) -> str:
     return (
-        f"# Task: give {rel}'s pointers pointer types\n\n"
+        f"# Task: {check.goal.format(rel=rel)}\n\n"
         f"The file is {rel} in the repo at the path in names.txt. A 64-bit host compile of it"
         f" reports {len(sites)} site(s):\n\n```\n{_site_lines(sites)}\n```\n\n"
         "Retype declarations in this file and in headers until the sites are gone or you can"
@@ -542,9 +549,20 @@ def run_session(
     db_path = s.definition.build_dir(worktree, version) / build.compile_commands
     db = CompileDB.load(db_path, worktree)
     entry = db.c_entry_near(rel)  # a file newer than the worktree's build borrows a sibling's
-    kind = "tu_types64" if port_config else "tu_names"
-    label = "types64" if port_config else "names"
-    version_ = TYPES_PROMPT_VERSION if port_config else PROMPT_VERSION
+    check = types64.PortConfig.load(port_config).kind if port_config else types64.POINTERS
+    kind = check.task_kind if port_config else "tu_names"
+    label = check.label if port_config else "names"
+    version_ = (
+        {
+            "tu_types64": TYPES_PROMPT_VERSION,
+            "tu_calls64": CALLS_PROMPT_VERSION,
+            "tu_decls64": DECLS_PROMPT_VERSION,
+            "tu_views64": VIEWS_PROMPT_VERSION,
+            "tu_returns64": RETURNS_PROMPT_VERSION,
+        }[kind]
+        if port_config
+        else PROMPT_VERSION
+    )
     spec = NamesSpec(
         worktree=str(worktree),
         session_file=rel,
@@ -598,7 +616,7 @@ def run_session(
         )
         script.chmod(0o755)
     (sandbox / "names.txt").write_text(f"{worktree / rel}\n", encoding="utf-8")
-    task = _types_task_md(rel, sites, 30) if port_config else _task_md(rel, functions, 30)
+    task = _types_task_md(rel, sites, 30, check) if port_config else _task_md(rel, functions, 30)
     (sandbox / "TASK.md").write_text(task, encoding="utf-8")
     (sandbox / "NOTES.md").write_text("", encoding="utf-8")
     (sandbox / "SUMMARY.json").write_text("{}\n", encoding="utf-8")
@@ -676,7 +694,7 @@ def run_session(
             )
             for e in entries
         )
-        counts = f"{len(sites)} -> {left} pointer sites"
+        counts = f"{len(sites)} -> {left} {check.site}s"
         if port_config:
             body = counts
         _git(worktree, "add", "-A")

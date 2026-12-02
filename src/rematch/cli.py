@@ -1049,10 +1049,11 @@ def types_all_cmd(
         busy = busy_files(conn)
     finally:
         conn.close()
+    config = types64.PortConfig.load(port)
     candidates = list(files)
     if not candidates:
-        found = types64.worklist(types64.PortConfig.load(port), live)
-        done = named_files(live, "types64")
+        found = types64.worklist(config, live)
+        done = named_files(live, config.kind.label)
         candidates = sorted(
             (f for f in found.files if f.endswith(".c") and f not in done),
             key=lambda f: (len(found.files[f]), f),
@@ -1073,7 +1074,7 @@ def types_all_cmd(
         workers,
         build_every,
         _echo_err,
-        label="types64",
+        label=config.kind.label,
         port_config=port.resolve(),
         max_includers=max_includers,
     ).run()
